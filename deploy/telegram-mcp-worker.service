@@ -1,0 +1,13 @@
+[Unit]
+Description=Telegram MCP worker (Telegram connection + webhook)
+After=network-online.target
+
+[Service]
+WorkingDirectory=/opt/telegram-mcp
+ExecStart=/opt/telegram-mcp/venv/bin/python worker.py
+Restart=always
+RestartSec=5
+User=telegram-mcp
+
+[Install]
+WantedBy=multi-user.target

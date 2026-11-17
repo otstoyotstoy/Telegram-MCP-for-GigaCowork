@@ -1,0 +1,13 @@
+[Unit]
+Description=Telegram MCP HTTP server
+After=network-online.target telegram-mcp-worker.service
+
+[Service]
+WorkingDirectory=/opt/telegram-mcp
+ExecStart=/opt/telegram-mcp/venv/bin/uvicorn server:app --host 127.0.0.1 --port 8010
+Restart=always
+RestartSec=5
+User=telegram-mcp
+
+[Install]
+WantedBy=multi-user.target
