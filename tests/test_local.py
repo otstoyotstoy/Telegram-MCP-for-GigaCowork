@@ -92,6 +92,7 @@ async def main():
         r = await h.post(url, json={})
         print("без токена:", r.status_code)
         assert r.status_code == 401
+        assert (await h.post(url + "?token=wrong", json={})).status_code == 401
         print("health:", (await h.get("http://127.0.0.1:8765/health")).json())
 
     results = {}
@@ -120,6 +121,19 @@ async def main():
                 results["send_ambig"] = await call("send_message", to="Иван", text="hi")
                 results["test_webhook"] = await call("test_webhook")
 
+    async def alt_auth():
+        n = 0
+        for u, hd in ((url + "?token=tok123", {}), ("http://127.0.0.1:8765/t/tok123/mcp", {}),
+                      (url, {"X-API-Key": "tok123"})):
+            async with streamablehttp_client(u, headers=hd) as (r, w, _):
+                async with ClientSession(r, w) as s:
+                    await s.initialize()
+                    n += 1
+        results["alt_auth"] = n
+
+    await asyncio.to_thread(lambda: asyncio.run(alt_auth()))
+    assert results["alt_auth"] == 3
+
     # клиент MCP в отдельном потоке/цикле, чтобы не блокировать IPC-воркер
     await asyncio.to_thread(lambda: asyncio.run(mcp_calls()))
 
@@ -134,7 +148,8 @@ async def main():
     assert results["phone8"]["match"]["id"] == 101
     assert results["at"]["match"]["id"] == 103
     assert "error" in results["nobody"]
-    assert "READ_ONLY" in results["send_ro"]["error"]
+    assert "READ_ONLY" in results["send_ro"]["error"] and results["send_ro"]["ok"] is False
+    assert results["ivan_petrov"]["ok"] is True
     assert "candidates" in results["send_ambig"]
 
     await asyncio.sleep(5)

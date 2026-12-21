@@ -72,6 +72,9 @@ except json.JSONDecodeError:
 WEBHOOK_MAX_ATTEMPTS = _int("WEBHOOK_MAX_ATTEMPTS", 8)
 EVENTS_RETENTION_DAYS = _int("EVENTS_RETENTION_DAYS", 7)
 
+# --- Ответы инструментов ---
+MAX_RESPONSE_CHARS = _int("MCP_MAX_RESPONSE_CHARS", 120000)
+
 # --- Запуск воркера ---
 WORKER_PYTHON = os.getenv("WORKER_PYTHON", "")
 AUTO_SPAWN_WORKER = _bool("AUTO_SPAWN_WORKER", True)

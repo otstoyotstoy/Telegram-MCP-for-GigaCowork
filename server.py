@@ -33,7 +33,8 @@ INSTRUCTIONS = """Коннектор к Telegram-аккаунту пользов
   уточните у пользователя и повторите с id нужного кандидата.
 - Перед отправкой по имени, если есть сомнения, вызовите resolve_recipient.
 - Новые входящие сообщения: get_unread (по всем чатам) или get_events (лента событий с after_id).
-- Не отправляйте массовые рассылки: у аккаунта есть лимиты, Telegram может его ограничить."""
+- Не отправляйте массовые рассылки: у аккаунта есть лимиты, Telegram может его ограничить.
+- Ошибки приходят обычным ответом {"ok": false, "error": "..."} — прочитайте и объясните пользователю."""
 
 mcp = FastMCP(
     "telegram",
@@ -66,13 +67,14 @@ async def _connect():
     return await asyncio.open_unix_connection(config.SOCKET_PATH, limit=128 * 1024 * 1024)
 
 
-async def worker_call(method: str, **params) -> Any:
+async def _worker_call(method: str, **params) -> Any:
     params = {k: v for k, v in params.items() if v is not None}
     try:
         reader, writer = await _connect()
     except (FileNotFoundError, ConnectionRefusedError):
         if not config.AUTO_SPAWN_WORKER:
-            return {"error": "Воркер Telegram не запущен. Запустите: python worker.py"}
+            return {"ok": False, "error": "Воркер Telegram не запущен. Запустите: python worker.py",
+                    "error_kind": "internal"}
         _spawn_worker()
         for _ in range(30):
             await asyncio.sleep(1)
@@ -82,7 +84,8 @@ async def worker_call(method: str, **params) -> Any:
             except (FileNotFoundError, ConnectionRefusedError):
                 continue
         else:
-            return {"error": "Воркер Telegram не запустился. Смотрите data/worker.log"}
+            return {"ok": False, "error": "Воркер Telegram не запустился. Смотрите data/worker.log",
+                    "error_kind": "internal"}
     try:
         writer.write((json.dumps({"method": method, "params": params}, ensure_ascii=False) + "\n").encode())
         await writer.drain()
@@ -91,9 +94,38 @@ async def worker_call(method: str, **params) -> Any:
         writer.close()
     resp = json.loads(line)
     if resp.get("ok"):
-        return resp["result"]
-    resp.pop("ok", None)
-    return resp  # {"error": ..., "candidates": [...]?}
+        res = resp["result"]
+        return {"ok": True, **res} if isinstance(res, dict) and "ok" not in res else res
+    resp["ok"] = False
+    resp.setdefault("error_kind", "input")
+    return resp  # {"ok": false, "error": ..., "candidates": [...]?}
+
+
+def _fit(result: Any, method: str) -> Any:
+    """Ограничивает размер ответа: длинные списки укорачиваются, ответ остаётся корректным JSON."""
+    if method == "download_media" or not isinstance(result, dict):
+        return result
+    if len(json.dumps(result, ensure_ascii=False, default=str)) <= config.MAX_RESPONSE_CHARS:
+        return result
+    for key in ("messages", "dialogs", "chats", "events", "contacts", "participants", "results"):
+        items = result.get(key)
+        if isinstance(items, list) and items:
+            while items and len(json.dumps(result, ensure_ascii=False, default=str)) > config.MAX_RESPONSE_CHARS:
+                items.pop(0 if key == "messages" else -1)
+            result["truncated"] = True
+            result["note"] = "Ответ укорочен по размеру — запросите меньше (limit) или по частям."
+            break
+    return result
+
+
+async def worker_call(method: str, **params) -> Any:
+    """Вызов воркера. Любая ошибка возвращается обычным ответом ok=false, а не ошибкой протокола MCP."""
+    try:
+        return _fit(await _worker_call(method, **params), method)
+    except asyncio.TimeoutError:
+        return {"ok": False, "error": "Telegram не ответил за 120 с. Повторите позже.", "error_kind": "telegram"}
+    except Exception as e:  # noqa: BLE001
+        return {"ok": False, "error": f"Внутренняя ошибка: {type(e).__name__}: {e}", "error_kind": "internal"}
 
 
 # ---------------- инструменты ----------------
@@ -348,22 +380,37 @@ async def webhook_test(request: Request):
 
 
 class BearerAuth:
-    """Пропускает /mcp только с правильным Bearer-токеном."""
+    """Пропускает /mcp с токеном: Bearer, X-API-Key, ?token= или путь /t/<токен>/mcp."""
 
     def __init__(self, app):
         self.app = app
 
     async def __call__(self, scope, receive, send):
-        if scope["type"] == "http" and scope["path"].startswith("/mcp"):
-            headers = dict(scope.get("headers") or [])
-            auth = headers.get(b"authorization", b"").decode()
-            token = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
-            if not _token_ok(token):
-                resp = JSONResponse({"error": "unauthorized"}, status_code=401,
-                                    headers={"WWW-Authenticate": "Bearer"})
-                await resp(scope, receive, send)
-                return
+        if scope["type"] == "http":
+            path = scope["path"]
+            if path.startswith("/t/"):
+                parts = path.split("/", 3)  # ['', 't', token, rest]
+                if not _token_ok(parts[2] if len(parts) > 2 else ""):
+                    return await self._deny(scope, receive, send)
+                scope = dict(scope, path="/" + (parts[3] if len(parts) > 3 else "mcp"))
+                scope["raw_path"] = scope["path"].encode()
+                return await self.app(scope, receive, send)
+            if path.startswith("/mcp"):
+                headers = dict(scope.get("headers") or [])
+                auth = headers.get(b"authorization", b"").decode()
+                token = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+                token = token or headers.get(b"x-api-key", b"").decode().strip()
+                if not token:
+                    from urllib.parse import parse_qs
+                    token = (parse_qs(scope.get("query_string", b"").decode()).get("token") or [""])[0]
+                if not _token_ok(token):
+                    return await self._deny(scope, receive, send)
         await self.app(scope, receive, send)
+
+    @staticmethod
+    async def _deny(scope, receive, send):
+        resp = JSONResponse({"error": "unauthorized"}, status_code=401, headers={"WWW-Authenticate": "Bearer"})
+        await resp(scope, receive, send)
 
 
 class LazySessionManager:
